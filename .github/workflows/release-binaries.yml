@@ -282,6 +282,8 @@ jobs:
                       --repo "${{ github.repository }}"
 
     docker-smoke-test:
+        # Only upstream publishes the manifests this test waits for.
+        if: github.repository == 'OpenHands/software-agent-sdk'
         name: Docker (${{ matrix.variant }}-${{ matrix.arch }})
         needs: resolve-tag
         runs-on: ${{ matrix.runner }}
