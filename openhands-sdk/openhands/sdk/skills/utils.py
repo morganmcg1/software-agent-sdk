@@ -49,6 +49,7 @@ def expand_variable_references(
     check_env: bool = False,
     expand_defaults: bool = True,
     support_unbraced: bool = False,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> Any:
     """Expand variable references in data structures.
 
@@ -73,6 +74,8 @@ def expand_variable_references(
         check_env: If True, check os.environ for unresolved variables.
         expand_defaults: If True, apply default values for unresolved variables.
         support_unbraced: If True, support $VAR syntax in addition to ${VAR}.
+        on_unresolved: Called with the name of each reference that has no
+            default and that no source resolved; the reference is kept as is.
 
     Returns:
         Data with variable references expanded.
@@ -108,6 +111,8 @@ def expand_variable_references(
             return default_value
 
         # Return original if not found (preserves placeholder)
+        if on_unresolved is not None and default_value is None:
+            on_unresolved(var_name)
         return match.group(0)
 
     def expand_value(value: Any) -> Any:
@@ -179,6 +184,8 @@ def expand_mcp_variables(
     get_secret: SecretLookup | None = None,
     *,  # keyword-only after this (PEP 3102)
     expand_defaults: bool = True,
+    expand_env: bool = True,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> dict:
     """Expand variables in MCP configuration.
 
@@ -201,20 +208,25 @@ def expand_mcp_variables(
         expand_defaults: If True, apply default values for unresolved variables.
             If False, preserve ${VAR:-default} as-is for later expansion.
             This allows deferred expansion when secrets are not yet available.
+        expand_env: If True, resolve variables from the process environment.
+            If False, leave them for a later pass that has the secrets, so a
+            host variable cannot pre-empt a conversation secret of that name.
+        on_unresolved: See ``expand_variable_references``.
 
     Returns:
         Configuration with variables expanded.
     """
     # Use the shared expansion function with MCP config settings:
-    # - check_env=True (check environment variables)
+    # - check_env (environment variables, unless deferred)
     # - support_unbraced=False (only ${VAR} syntax for config files)
     expanded_config = expand_variable_references(
         config,
         variables=variables,
         get_secret=get_secret,
-        check_env=True,
+        check_env=expand_env,
         expand_defaults=expand_defaults,
         support_unbraced=False,
+        on_unresolved=on_unresolved,
     )
 
     if not isinstance(expanded_config, dict):
@@ -225,8 +237,14 @@ def expand_mcp_variables(
 def expand_mcp_servers(
     servers: Mapping[str, MCPServer],
     get_secret: SecretLookup | None = None,
+    *,
+    expand_defaults: bool = True,
+    on_unresolved: Callable[[str], None] | None = None,
 ) -> dict[str, MCPServer]:
     """Expand ``${VAR}`` placeholders in MCP servers, applying defaults.
+
+    With ``expand_defaults=False``, ``${VAR:-default}`` stays as it is when
+    nothing resolves it, for a later pass that has the conversation's secrets.
 
     Servers with ``literal_values`` are returned untouched: they come from an
     Agent Plugins package, whose loader has already expanded the only two
@@ -243,7 +261,8 @@ def expand_mcp_servers(
         {"mcpServers": dump_mcp_config(expandable)},
         {},
         get_secret=get_secret,
-        expand_defaults=True,
+        expand_defaults=expand_defaults,
+        on_unresolved=on_unresolved,
     )
     return {**servers, **coerce_mcp_config(expanded["mcpServers"])}
 
@@ -254,6 +273,7 @@ def load_mcp_config(
     get_secret: SecretLookup | None = None,
     *,  # keyword-only after this (PEP 3102)
     expand_defaults: bool = True,
+    expand_env: bool = True,
 ) -> dict:
     """Load and parse .mcp.json with variable expansion.
 
@@ -265,6 +285,8 @@ def load_mcp_config(
         expand_defaults: If True, apply default values for unresolved variables.
             If False, preserve ${VAR:-default} as-is for later expansion.
             Use False during plugin loading to defer until secrets are available.
+        expand_env: If False, leave environment variables unexpanded too, for
+            the same reason: secrets take precedence over the host environment.
 
     Returns:
         Parsed MCP configuration dictionary.
@@ -277,7 +299,9 @@ def load_mcp_config(
             config = json.load(f)
     except json.JSONDecodeError as e:
         raise SkillValidationError(f"Invalid JSON in {mcp_json_path}: {e}") from e
-    except OSError as e:
+    except (UnicodeDecodeError, OSError) as e:
+        # Bytes that are not UTF-8 are as unreadable as a missing file, and
+        # callers handle a skill validation failure rather than a raw error.
         raise SkillValidationError(f"Cannot read {mcp_json_path}: {e}") from e
 
     if not isinstance(config, dict):
@@ -292,7 +316,11 @@ def load_mcp_config(
 
     # Expand variables (includes secrets if provided)
     config = expand_mcp_variables(
-        config, variables, get_secret=get_secret, expand_defaults=expand_defaults
+        config,
+        variables,
+        get_secret=get_secret,
+        expand_defaults=expand_defaults,
+        expand_env=expand_env,
     )
 
     # Validate the external .mcp.json shape using FastMCP's config model.
@@ -523,7 +551,7 @@ def find_regular_md_files(
             and (root is None or resolves_within(f, root))
         ]
     for f in sorted(skill_dir.rglob("*.md")):
-        is_readme = f.name == "README.md"
+        is_readme = f.name.lower() == "readme.md"
         is_skill_md = f.name.lower() == "skill.md"
         is_in_excluded_dir = any(f.is_relative_to(d) for d in exclude_dirs)
         if not is_readme and not is_skill_md and not is_in_excluded_dir:

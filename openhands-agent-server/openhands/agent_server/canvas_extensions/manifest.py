@@ -90,7 +90,9 @@ class CanvasExtensionContributes(BaseModel):
         return v
 
 
-BackendPlatform = Literal["linux-amd64", "linux-arm64"]
+BackendPlatform = Literal[
+    "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64"
+]
 
 
 class CanvasExtensionBackendArtifact(BaseModel):
@@ -163,14 +165,66 @@ class CanvasExtensionBackend(BaseModel):
     """Optional trusted backend declaration for schema-1 Canvas Apps."""
 
     schema_version: Literal[1]
-    artifacts: dict[BackendPlatform, CanvasExtensionBackendArtifact] = Field(
-        min_length=1
+    artifacts: dict[
+        Literal["linux-amd64", "linux-arm64"], CanvasExtensionBackendArtifact
+    ] = Field(min_length=1)
+    additional_artifacts: dict[str, CanvasExtensionBackendArtifact] = Field(
+        default_factory=dict,
+        description="Additional platform artifacts; unknown platforms are ignored.",
     )
     argv: list[str] = Field(min_length=1)
     health: CanvasExtensionBackendHealth = Field(
         default_factory=CanvasExtensionBackendHealth
     )
     inherit_environment: list[str] = Field(default_factory=list)
+    secret_refs: list[str] = Field(default_factory=list)
+
+    @field_validator("secret_refs")
+    @classmethod
+    def _validate_secret_refs(cls, value: list[str]) -> list[str]:
+        reserved = {
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TZ",
+            "PWD",
+            "SHELL",
+            "ENV",
+            "BASH_ENV",
+            "IFS",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "NODE_OPTIONS",
+            "SESSION_API_KEY",
+            "LOCAL_BACKEND_API_KEY",
+            "VITE_SESSION_API_KEY",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+        }
+        if len(value) != len(set(value)):
+            raise ValueError("secret_refs entries must be unique")
+        for name in value:
+            if (
+                not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or name.upper() in reserved
+                or name.upper().startswith(
+                    (
+                        "OH_",
+                        "OPENHANDS_",
+                        "LD_",
+                        "DYLD_",
+                        "PYTHON",
+                        "NODE_",
+                        "BASH_",
+                        "UV_",
+                    )
+                )
+            ):
+                raise ValueError("secret_refs contains an invalid or reserved name")
+        return value
 
     @field_validator("argv")
     @classmethod

@@ -11,10 +11,10 @@ Remove an entry when upstream provides the same behavioral contract.
 ## Baseline
 
 - Upstream baseline:
-  [v1.58.2](https://github.com/OpenHands/software-agent-sdk/tree/v1.58.2)
+  [v1.73.1](https://github.com/OpenHands/software-agent-sdk/tree/v1.73.1)
   plus upstream `main` through
-  [d0d9d813](https://github.com/OpenHands/software-agent-sdk/commit/d0d9d8132)
-  (2026-10-26)
+  [e463c498](https://github.com/OpenHands/software-agent-sdk/commit/e463c498dae8d12e183b221efa39d0b2d140d67a)
+  (2026-12-23)
 - Fork branch:
   [morganmcg1/software-agent-sdk:main](https://github.com/morganmcg1/software-agent-sdk/tree/main)
 
@@ -42,6 +42,9 @@ the complete local OpenHands event log.
   restart. Continued calls send current system instructions and only input
   created after the stored response boundary. Tool failures between parallel
   actions from that response remain in the next request.
+  Each compaction item produces a `ResponsesCompactionEvent` with the item
+  and response IDs. This event carries no encrypted content and never enters
+  the model's input.
 - **Anthropic Messages:** <code>anthropic_compact_threshold</code> enables
   native compaction. The provider's opaque compaction block survives tool
   actions, parallel calls, serialization, and process restarts, then is
@@ -140,6 +143,18 @@ remains available through <code>openhands-sdk[laminar]</code>.
 
 Source commit:
 [527771ce](https://github.com/morganmcg1/software-agent-sdk/commit/527771ce).
+
+## Compatibility with upstream 1.73.1
+
+The 2026-12-23 sync includes upstream's tool-call batching, message queue,
+and LiteLLM 1.108.x support. The fork uses the local attempt ID to identify
+parallel actions when the provider reuses a response ID. During a
+provider-managed step, incoming messages wait in the queue until the response
+is durable. A message received on the final iteration remains available for
+the next run.
+
+Upstream handles specific vLLM and SGLang overflow errors. The fork still
+recognizes the generic `maximum context length` error.
 
 ## Compatibility with upstream 1.58.2
 

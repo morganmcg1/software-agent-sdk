@@ -83,6 +83,27 @@ def build_profile_verification(
     )
 
 
+class ProfileSandboxSettings(BaseModel):
+    """Sandbox launch metadata for a profile, read by the host that provisions
+    sandboxes.
+
+    Kept apart from the agent configuration: :func:`~openhands.sdk.launch.resolve`
+    never copies it into ``AgentSettings``, and an agent server that does not
+    create sandboxes ignores it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(
+        min_length=1,
+        description=(
+            "Id of a sandbox spec (for example an agent-server image) the host "
+            "advertises. Applies only when a new sandbox is created; the host "
+            "decides how a spec it no longer offers is handled."
+        ),
+    )
+
+
 class AgentProfileInfo(BaseModel):
     """Summary projection of a stored profile (no secret instantiation)."""
 
@@ -91,6 +112,7 @@ class AgentProfileInfo(BaseModel):
     agent_kind: str = "openhands"
     revision: int | None = None
     llm_profile_ref: str | None = None
+    available_llm_profile_refs: list[str] | Literal["all"] | None = None
     mcp_server_refs: list[str] | None = None
 
 
@@ -162,6 +184,51 @@ class AgentProfileBase(BaseModel):
             "provider credential to receive it."
         ),
     )
+    # Built-in integrations (GitHub, GitLab, Bitbucket, Slack, Jira Data
+    # Center, Azure DevOps, ...) are connected per user; a profile narrows
+    # which of them a conversation may use. Same tri-state as ``secret_refs``:
+    # an allow-list over whatever the launch supplies, so an unmatched name
+    # is a harmless no-op and nothing is added back.
+    integration_refs: list[str] | None = Field(
+        default=None,
+        description=(
+            "Which of the user's connected built-in integrations to expose to "
+            "this agent. null = all; [] = none; a non-null list = filter to the "
+            "named integrations."
+        ),
+    )
+    sandbox: ProfileSandboxSettings | None = Field(
+        default=None,
+        description=(
+            "Sandbox to start new conversations with. null = the host's own "
+            "default selection."
+        ),
+    )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` rather than inside it: the strategy decides
+    # whether a new sandbox is started at all, so a profile can set it without
+    # naming a spec.
+    sandbox_grouping_strategy: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How the host places a new conversation among the user's running "
+            "sandboxes: in a new sandbox or in an existing one. The values are "
+            "the host's own. null = the host's default strategy."
+        ),
+    )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` for the same reason as the strategy: a profile
+    # can limit what a sandbox may do without naming a spec.
+    sandbox_permission_level: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How much of the host's API the credentials inside a new sandbox "
+            "may use. The values are the host's own. null = the host's default "
+            "level."
+        ),
+    )
 
 
 class OpenHandsAgentProfile(AgentProfileBase):
@@ -184,9 +251,20 @@ class OpenHandsAgentProfile(AgentProfileBase):
     llm_profile_ref: str = Field(
         min_length=1,
         description=(
-            "Name of the saved LLM profile to resolve for this agent. The "
-            "profile itself stores no LLM credential — it lives on the "
-            "referenced LLM profile."
+            "Name of the saved LLM profile to use as this agent's default "
+            "route. The profile itself stores no LLM credential — it lives on "
+            "the referenced LLM profile."
+        ),
+    )
+    available_llm_profile_refs: list[str] | Literal["all"] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "LLM profiles this agent may use. A list scopes the agent to those "
+            "saved profiles; 'all' exposes every saved LLM profile at launch; "
+            "null preserves legacy single-LLM behavior. When more than one "
+            "route is available, launch materializes a RouterLLM with "
+            "`llm_profile_ref` selected as the default route."
         ),
     )
     agent: str = Field(
@@ -275,6 +353,18 @@ class OpenHandsAgentProfile(AgentProfileBase):
         ),
     )
 
+    @model_validator(mode="after")
+    def _normalize_available_llm_profile_refs(self) -> OpenHandsAgentProfile:
+        if (
+            self.available_llm_profile_refs is None
+            or self.available_llm_profile_refs == "all"
+        ):
+            return self
+        refs = [self.llm_profile_ref, *self.available_llm_profile_refs]
+        normalized = list(dict.fromkeys(refs))
+        self.available_llm_profile_refs = normalized
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def _reject_removed_tool_switches(cls, data: Any) -> Any:
@@ -315,7 +405,7 @@ class ACPAgentProfile(AgentProfileBase):
     # No skill-selection field: ACP agents own their tooling and prompt
     # construction. Project skills never reach one (the CLI reads the repo
     # itself, #4019); whether any managed skill does is a deployment choice the
-    # caller expresses through ``resolve_agent_profile``'s ``available_skills``.
+    # caller expresses through ``openhands.sdk.launch.resolve``'s skill catalog.
     acp_server: ACPServerKind = Field(
         default="claude-code",
         description=(
@@ -328,6 +418,13 @@ class ACPAgentProfile(AgentProfileBase):
         description=(
             "Model identifier for the ACP server (e.g. 'claude-opus-4-8'). "
             "Leave blank to let the server pick its default."
+        ),
+    )
+    acp_effort: str | None = Field(
+        default=None,
+        description=(
+            "Reasoning effort for the ACP server (e.g. 'high'). Leave blank to "
+            "let the server pick its default."
         ),
     )
     acp_session_mode: str | None = Field(
@@ -388,6 +485,13 @@ class LaunchedAgentProfile(BaseModel):
             "null preserves unrestricted behavior for older conversations."
         ),
     )
+    integration_refs: list[str] | None = Field(
+        default=None,
+        description=(
+            "Built-in integration allow-list captured at launch. "
+            "null preserves unrestricted behavior for older conversations."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         description=(
@@ -398,6 +502,9 @@ class LaunchedAgentProfile(BaseModel):
 
     def allows_secret(self, name: str) -> bool:
         return self.secret_refs is None or name in self.secret_refs
+
+    def allows_integration(self, name: str) -> bool:
+        return self.integration_refs is None or name in self.integration_refs
 
 
 def _agent_profile_discriminator(value: Any) -> str:

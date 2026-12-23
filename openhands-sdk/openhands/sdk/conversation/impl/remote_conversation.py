@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Final, Self, SupportsIndex, overload
 from urllib.parse import urlparse
+from uuid import UUID
 
 import httpx
 import websockets
@@ -18,6 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.base import BaseConversation, ConversationStateProtocol
+from openhands.sdk.utils.pydantic_secrets import client_context
 
 
 if TYPE_CHECKING:
@@ -27,6 +29,7 @@ from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.exceptions import (
     ConversationRunError,
+    RemoteConversationValueError,
     WebSocketConnectionError,
 )
 from openhands.sdk.conversation.secret_registry import (
@@ -48,6 +51,7 @@ from openhands.sdk.conversation.visualizer import (
 )
 from openhands.sdk.event.acp_tool_call import ACPToolCallEvent
 from openhands.sdk.event.base import Event
+from openhands.sdk.event.confirmation import ConfirmationDecisionEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -57,7 +61,13 @@ from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.event.streaming_delta import StreamingDeltaEvent
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import (
+    LLM,
+    Message,
+    ModelRouterSelection,
+    ModelRouterStatus,
+    TextContent,
+)
 from openhands.sdk.logger import DEBUG, get_logger
 from openhands.sdk.observability.laminar import (
     OPERATION_METADATA_KEY,
@@ -73,14 +83,20 @@ from openhands.sdk.security.confirmation_policy import (
 from openhands.sdk.tool.client_tool import ClientTool, ClientToolSpec
 from openhands.sdk.utils.redact import http_error_log_content
 from openhands.sdk.workspace import LocalWorkspace, RemoteWorkspace
+from openhands.sdk.workspace.remote.credentials import (
+    AuthScheme,
+    CredentialProvider,
+    CredentialProviderError,
+    resolve_credential,
+    websocket_auth_frame,
+)
 
 
 logger = get_logger(__name__)
 
 CONVERSATIONS_PATH = "/api/conversations"
 FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
-_WEBSOCKET_AUTH_TYPE: Final = "auth"
-_WEBSOCKET_SESSION_API_KEY_FIELD: Final = "session_api_key"
+_WEBSOCKET_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024
 
 
 def _agent_kind_mismatch_message(conversation_id: ConversationID) -> str:
@@ -179,6 +195,8 @@ class WebSocketCallbackClient:
     callback: ConversationCallbackType
     on_reconnect: Callable[[], object] | None
     api_key: str | None
+    api_key_provider: CredentialProvider | None
+    auth_scheme: AuthScheme
     _thread: threading.Thread | None
     _stop: threading.Event
     _ready: threading.Event
@@ -190,19 +208,25 @@ class WebSocketCallbackClient:
         callback: ConversationCallbackType,
         api_key: str | None = None,
         on_reconnect: Callable[[], object] | None = None,
+        api_key_provider: CredentialProvider | None = None,
+        auth_scheme: AuthScheme = "session_api_key",
     ):
         self.host = host
         self.conversation_id = conversation_id
         self.callback = callback
         self.api_key = api_key
+        self.api_key_provider = api_key_provider
+        self.auth_scheme = auth_scheme
         self.on_reconnect = on_reconnect
         self._thread = None
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self.failure_reason: str | None = None
 
     def start(self) -> None:
         if self._thread:
             return
+        self.failure_reason = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -266,14 +290,18 @@ class WebSocketCallbackClient:
         has_connected = False
         while not self._stop.is_set():
             try:
-                async with websockets.connect(ws_url) as ws:
-                    if self.api_key:
+                async with websockets.connect(
+                    ws_url, max_size=_WEBSOCKET_MAX_MESSAGE_SIZE
+                ) as ws:
+                    # Resolved on every (re)connect so a refreshed token is
+                    # presented; a provider may block, so keep it off the loop.
+                    credential = await asyncio.to_thread(
+                        resolve_credential, self.api_key, self.api_key_provider
+                    )
+                    if credential:
                         await ws.send(
                             json.dumps(
-                                {
-                                    "type": _WEBSOCKET_AUTH_TYPE,
-                                    _WEBSOCKET_SESSION_API_KEY_FIELD: self.api_key,
-                                }
+                                websocket_auth_frame(credential, self.auth_scheme)
                             )
                         )
                     delay = 1.0
@@ -303,11 +331,27 @@ class WebSocketCallbackClient:
                                 "ws_event_processing_error", stack_info=True
                             )
             except ConnectionClosed as exc:
+                if any(
+                    frame is not None and frame.code == 1009
+                    for frame in (exc.rcvd, exc.sent)
+                ):
+                    self.failure_reason = (
+                        "WebSocket message too big (close code 1009) for conversation "
+                        f"{self.conversation_id}; the SDK receive limit is "
+                        f"{_WEBSOCKET_MAX_MESSAGE_SIZE} bytes."
+                    )
+                    logger.error(self.failure_reason)
+                    self._stop.set()
+                    break
                 if _is_fatal_websocket_close(exc):
                     logger.debug("ws_connection_closed_fatal", exc_info=True)
                     self._stop.set()
                     break
                 logger.debug("ws_connection_closed_retry", exc_info=True)
+                await self._sleep_before_retry(delay)
+                delay = min(delay * 2, 30.0)
+            except CredentialProviderError as exc:
+                logger.error("ws_credential_refresh_failed: %s", exc)
                 await self._sleep_before_retry(delay)
                 delay = min(delay * 2, 30.0)
             except Exception:
@@ -362,10 +406,8 @@ class RemoteEventsList(EventsListBase):
         # Initial fetch to sync existing events
         self._do_full_sync()
 
-    def _do_full_sync(self) -> None:
-        """Perform a full sync with the remote API."""
-        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
-
+    def _fetch_events(self) -> list[Event]:
+        """Fetch every event before cache ordering or ACP card merging."""
         events = []
         page_id = None
 
@@ -387,7 +429,12 @@ class RemoteEventsList(EventsListBase):
             if not data.get("next_page_id"):
                 break
             page_id = data["next_page_id"]
+        return events
 
+    def _do_full_sync(self) -> None:
+        """Perform a full sync with the remote API."""
+        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
+        events = self._fetch_events()
         self._cached_events = events
         self._cached_event_ids.update(e.id for e in events)
         logger.debug(f"Full sync completed, {len(events)} events cached")
@@ -559,6 +606,7 @@ class RemoteState(ConversationStateProtocol):
     _conversation_info_base_path: str
     _events: RemoteEventsList
     _cached_state: dict | None
+    _refresh_required: bool
     _lock: threading.RLock
 
     def __init__(
@@ -567,24 +615,26 @@ class RemoteState(ConversationStateProtocol):
         conversation_id: str,
         conversation_info_base_path: str = CONVERSATIONS_PATH,
         events_base_path: str = CONVERSATIONS_PATH,
+        initial_state: dict | None = None,
     ):
         self._client = client
         self._conversation_id = conversation_id
         self._conversation_info_base_path = conversation_info_base_path
         self._events = RemoteEventsList(client, conversation_id, events_base_path)
 
-        # Cache for state information to avoid REST calls
-        self._cached_state = None
+        # Cache for state information to avoid REST calls. Seeded with the
+        # ConversationInfo the server returned on create/attach, when known.
+        self._cached_state = initial_state
+        self._refresh_required = False
         self._lock = threading.RLock()
 
     def _get_conversation_info(self) -> dict:
         """Fetch the latest conversation info from the remote API."""
         with self._lock:
             # Return cached state if available
-            if self._cached_state is not None:
+            if self._cached_state is not None and not self._refresh_required:
                 return self._cached_state
 
-            # Fallback to REST API if no cached state
             return self.refresh_from_server()
 
     def refresh_from_server(self) -> dict:
@@ -595,19 +645,25 @@ class RemoteState(ConversationStateProtocol):
             f"{self._conversation_info_base_path}/{self._conversation_id}",
         )
         state = resp.json()
+        self._replace_snapshot(state)
+        return state
+
+    def _replace_snapshot(self, state: dict) -> None:
         with self._lock:
             self._cached_state = state
-            return state
+            self._refresh_required = False
+
+    def _invalidate_snapshot(self) -> None:
+        with self._lock:
+            self._refresh_required = True
 
     def update_state_from_event(self, event: ConversationStateUpdateEvent) -> None:
         """Update cached state from a ConversationStateUpdateEvent."""
         with self._lock:
             # Handle full state snapshot
             if event.key == FULL_STATE_KEY:
-                # Update cached state with the full snapshot
-                if self._cached_state is None:
-                    self._cached_state = {}
-                self._cached_state.update(event.value)
+                # Snapshots omit null fields, so merging would retain cleared values.
+                self._cached_state = dict(event.value)
             else:
                 # Handle individual field updates
                 if self._cached_state is None:
@@ -714,6 +770,11 @@ class RemoteState(ConversationStateProtocol):
         return ConversationStats.model_validate(stats_data)
 
     @property
+    def max_budget_per_run(self) -> float | None:
+        """The server's limit on accumulated conversation LLM cost."""
+        return self._get_conversation_info().get("max_budget_per_run")
+
+    @property
     def hook_config(self) -> HookConfig | None:
         """Get hook configuration (fetched from remote)."""
         info = self._get_conversation_info()
@@ -759,7 +820,7 @@ class RemoteConversation(BaseConversation):
     workspace: RemoteWorkspace
     _client: httpx.Client
     _cleanup_initiated: bool
-    _terminal_status_queue: Queue[str]
+    _terminal_status_queue: Queue[tuple[str, str | None]]
     _run_armed: threading.Event
     delete_on_close: bool = False
 
@@ -771,6 +832,7 @@ class RemoteConversation(BaseConversation):
         conversation_id: ConversationID | None = None,
         callbacks: list[ConversationCallbackType] | None = None,
         max_iteration_per_run: int = 500,
+        max_budget_per_run: float | None = None,
         stuck_detection: bool = True,
         stuck_detection_thresholds: (
             StuckDetectionThresholds | Mapping[str, int] | None
@@ -801,6 +863,9 @@ class RemoteConversation(BaseConversation):
             conversation_id: Optional existing conversation id to attach to
             callbacks: Optional callbacks to receive events (not yet streamed)
             max_iteration_per_run: Max iterations configured on server
+            max_budget_per_run: Optional hard cost ceiling (USD) enforced on
+                    the server. Only applied when creating a new conversation;
+                    read the current limit from ``max_budget_per_run``.
             stuck_detection: Whether to enable stuck detection on server
             stuck_detection_thresholds: Optional configuration for stuck detection
                       thresholds. Can be a StuckDetectionThresholds instance or
@@ -849,6 +914,7 @@ class RemoteConversation(BaseConversation):
         # this has to happen before ``_initialize_connection`` syncs events.
         attached_tool_module_qualnames: Mapping[str, str] = {}
 
+        initial_state: dict | None = None
         should_create = conversation_id is None
         if conversation_id is not None:
             # Try to attach to existing conversation
@@ -863,6 +929,7 @@ class RemoteConversation(BaseConversation):
                 should_create = True
             else:
                 info = resp.json()
+                initial_state = info
                 agent_payload = info.get("agent")
                 if agent_payload is not None:
                     remote_agent = _validate_remote_agent(agent_payload)
@@ -890,10 +957,11 @@ class RemoteConversation(BaseConversation):
 
             payload = {
                 "agent": agent.model_dump(
-                    mode="json", context={"expose_secrets": True}
+                    mode="json", context=client_context("plaintext")
                 ),
                 "initial_message": None,
                 "max_iterations": max_iteration_per_run,
+                "max_budget_per_run": max_budget_per_run,
                 "stuck_detection": stuck_detection,
                 # We need to convert RemoteWorkspace to LocalWorkspace for the server
                 "workspace": LocalWorkspace(
@@ -945,20 +1013,24 @@ class RemoteConversation(BaseConversation):
                 CONVERSATIONS_PATH,
                 json=payload,
             )
-            data = resp.json()
+            info = resp.json()
+            initial_state = info
             # Expect a ConversationInfo
-            cid = data.get("id") or data.get("conversation_id")
+            cid = info.get("id") or info.get("conversation_id")
             if not cid:
                 raise RuntimeError(
                     "Invalid response from server: missing conversation id"
                 )
             conversation_id = uuid.UUID(cid)
+            # The server may add tools the client never imported (for example
+            # an experimental feature's tool), so restore what it reports.
+            attached_tool_module_qualnames = info.get("tool_module_qualnames") or {}
 
             workspace.register_conversation(str(conversation_id))
 
         assert conversation_id is not None
-        # Register the persisted tools before connecting so that events synced
-        # during ``_initialize_connection`` can be deserialized. ``_from_info``
+        # Register the conversation's tools before connecting so that events
+        # synced during ``_initialize_connection`` can be deserialized. ``_from_info``
         # does the same for the ``attach``/``create`` entry points.
         _restore_tool_registrations(attached_tool_module_qualnames)
         self._initialize_connection(
@@ -968,6 +1040,7 @@ class RemoteConversation(BaseConversation):
             callbacks=callbacks,
             token_callbacks=token_callbacks,
             max_iteration_per_run=max_iteration_per_run,
+            initial_state=initial_state,
             client_tools=[*(client_tools or []), *attached_client_tools],
             visualizer=visualizer,
         )
@@ -1030,7 +1103,7 @@ class RemoteConversation(BaseConversation):
             "POST",
             CONVERSATIONS_PATH,
             json=request.model_dump(
-                mode="json", exclude_none=True, context={"expose_secrets": True}
+                mode="json", exclude_none=True, context=client_context("plaintext")
             ),
         )
         info = response.json()
@@ -1087,6 +1160,7 @@ class RemoteConversation(BaseConversation):
             conversation_id=uuid.UUID(info["id"]),
             callbacks=callbacks,
             max_iteration_per_run=info["max_iterations"],
+            initial_state=info,
             client_tools=[
                 ClientToolSpec.model_validate(spec)
                 for spec in info.get("client_tools") or []
@@ -1104,6 +1178,7 @@ class RemoteConversation(BaseConversation):
         callbacks: list[ConversationCallbackType] | None,
         max_iteration_per_run: int,
         client_tools: list[ClientToolSpec],
+        initial_state: dict | None = None,
         visualizer: (
             type[ConversationVisualizerBase] | ConversationVisualizerBase | None
         ),
@@ -1118,8 +1193,9 @@ class RemoteConversation(BaseConversation):
         self.workspace = workspace
         self._client = workspace.client
         self._cleanup_initiated = False
-        self._terminal_status_queue: Queue[str] = Queue()
+        self._terminal_status_queue: Queue[tuple[str, str | None]] = Queue()
         self._run_armed = threading.Event()
+        self._pause_requests = 0
 
         self._id = conversation_id
         # Register client tool action types locally so WebSocket/persisted
@@ -1135,7 +1211,9 @@ class RemoteConversation(BaseConversation):
             ClientTool.from_spec(spec)
 
         # Initialize the remote state
-        self._state = RemoteState(self._client, str(self._id))
+        self._state = RemoteState(
+            self._client, str(self._id), initial_state=initial_state
+        )
 
         # Add default callback to maintain local event state
         default_callback = self._state.events.create_default_callback()
@@ -1146,8 +1224,8 @@ class RemoteConversation(BaseConversation):
         self._callbacks.append(state_update_callback)
 
         # Add callback to handle LLM completion logs
-        # Register callback if any LLM has log_completions enabled
-        if any(llm.log_completions for llm in agent.get_all_llms()):
+        # Register callback if any LLM has log_completions_to_file enabled
+        if any(llm.log_completions_to_file for llm in agent.get_all_llms()):
             llm_log_callback = self._create_llm_completion_log_callback()
             self._callbacks.append(llm_log_callback)
 
@@ -1187,7 +1265,7 @@ class RemoteConversation(BaseConversation):
                     ConversationExecutionStatus.ERROR,
                     ConversationExecutionStatus.STUCK,
                 ):
-                    self._terminal_status_queue.put(status.value)
+                    self._terminal_status_queue.put((status.value, None))
                 return
 
             if event.key != FULL_STATE_KEY:
@@ -1210,7 +1288,9 @@ class RemoteConversation(BaseConversation):
                 return
 
             if status != ConversationExecutionStatus.RUNNING:
-                self._terminal_status_queue.put(status.value)
+                self._terminal_status_queue.put(
+                    (status.value, event.value.get("leaf_event_id"))
+                )
 
         # Compose all callbacks into a single callback
         all_callbacks = self._callbacks + [run_complete_callback]
@@ -1249,6 +1329,8 @@ class RemoteConversation(BaseConversation):
             conversation_id=str(self._id),
             callback=socket_callback,
             api_key=self.workspace.api_key,
+            api_key_provider=self.workspace.api_key_provider,
+            auth_scheme=self.workspace.auth_scheme,
             on_reconnect=replay_missed_events,
         )
         self._ws_client.start()
@@ -1272,6 +1354,7 @@ class RemoteConversation(BaseConversation):
                     self._id,
                 )
             else:
+                failure_reason = self._ws_client.failure_reason
                 try:
                     self._ws_client.stop()
                 except Exception:
@@ -1281,6 +1364,7 @@ class RemoteConversation(BaseConversation):
                 raise WebSocketConnectionError(
                     conversation_id=self._id,
                     timeout=ws_timeout,
+                    message=failure_reason,
                 )
 
         # Reconcile events after WebSocket is ready to catch any events that
@@ -1305,9 +1389,9 @@ class RemoteConversation(BaseConversation):
                     target_llm = llm
                     break
 
-            if not target_llm or not target_llm.log_completions:
+            if not target_llm or not target_llm.log_completions_to_file:
                 logger.debug(
-                    f"No LLM with log_completions enabled found "
+                    f"No LLM with log_completions_to_file enabled found "
                     f"for usage_id={event.usage_id}"
                 )
                 return
@@ -1334,6 +1418,11 @@ class RemoteConversation(BaseConversation):
         return self._state
 
     @property
+    def max_budget_per_run(self) -> float | None:
+        """The server's limit on accumulated conversation LLM cost."""
+        return self._state.max_budget_per_run
+
+    @property
     def conversation_stats(self):
         return self._state.stats
 
@@ -1347,7 +1436,12 @@ class RemoteConversation(BaseConversation):
         )
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        message_id: UUID | None = None,
+    ) -> None:
         if isinstance(message, str):
             message = Message(role="user", content=[TextContent(text=message)])
         assert message.role == "user", (
@@ -1360,6 +1454,8 @@ class RemoteConversation(BaseConversation):
         }
         if sender is not None:
             payload["sender"] = sender
+        if message_id is not None:
+            payload["message_id"] = str(message_id)
         _send_request(
             self._client,
             "POST",
@@ -1385,8 +1481,27 @@ class RemoteConversation(BaseConversation):
                 (only used when blocking=True). Default is 3600 seconds.
 
         Raises:
-            ConversationRunError: If the run fails or times out.
+            ConversationRunError: If the run fails or times out, including when
+                it ends in ``ERROR`` (e.g. the iteration limit) or ``STUCK``.
+                ``LocalConversation.run()`` returns with that status instead.
         """
+        self._start_run(
+            f"{CONVERSATIONS_PATH}/{self._id}/run",
+            None,
+            blocking,
+            poll_interval,
+            timeout,
+        )
+
+    def _start_run(
+        self,
+        url: str,
+        body: dict[str, object] | None,
+        blocking: bool,
+        poll_interval: float,
+        timeout: float,
+    ) -> None:
+        """POST ``body`` to ``url``, which starts a run, and wait if blocking."""
         # Disarm and drain any stale terminal status events from previous runs
         # before arming for the new one. _run_armed gates full-state WS snapshots
         # in run_complete_callback; clearing it here prevents the initial WS
@@ -1394,16 +1509,21 @@ class RemoteConversation(BaseConversation):
         self._run_armed.clear()
         self._drain_terminal_status_queue()
         run_start_event_count = len(self._state.events)
+        start_info = self._state.model_dump().copy() if blocking else {}
+        started_waiting = (
+            start_info.get("execution_status")
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        start_leaf_id = start_info.get("leaf_event_id")
 
-        # Trigger a run on the server using the dedicated run endpoint.
-        # Let the server tell us if it's already running (409), avoiding an extra GET.
         try:
             resp = _send_request(
                 self._client,
                 "POST",
-                f"{CONVERSATIONS_PATH}/{self._id}/run",
+                url,
                 acceptable_status_codes={200, 201, 204, 409},
                 timeout=30,  # Short timeout for trigger request
+                **({} if body is None else {"json": body}),
             )
         except Exception as e:  # httpx errors already logged by _send_request
             # Surface conversation id to help resuming
@@ -1411,6 +1531,7 @@ class RemoteConversation(BaseConversation):
 
         if resp.status_code == 409:
             logger.info("Conversation is already running; skipping run trigger")
+            started_waiting = False
         else:
             logger.info(f"run() triggered successfully: {resp}")
 
@@ -1420,7 +1541,11 @@ class RemoteConversation(BaseConversation):
             self._run_armed.set()
             try:
                 self._wait_for_run_completion(
-                    poll_interval, timeout, run_start_event_count
+                    poll_interval,
+                    timeout,
+                    run_start_event_count,
+                    started_waiting=started_waiting,
+                    start_leaf_id=start_leaf_id,
                 )
             finally:
                 self._run_armed.clear()
@@ -1430,6 +1555,9 @@ class RemoteConversation(BaseConversation):
         poll_interval: float = 1.0,
         timeout: float = 1800.0,
         since: int = 0,
+        *,
+        started_waiting: bool,
+        start_leaf_id: str | None,
     ) -> None:
         """Wait for the conversation run to complete.
 
@@ -1440,8 +1568,8 @@ class RemoteConversation(BaseConversation):
 
         As a fallback, it also polls the server periodically. If the WebSocket
         is delayed or disconnected, polling still surfaces ERROR/STUCK promptly.
-        A REST-only FINISHED status is not authoritative because stop hooks can
-        still revert it to RUNNING before the server-side run task exits.
+        A settled confirmation wait can complete from REST; older servers
+        without run activity information use the sustained-status fallback.
 
         Args:
             poll_interval: Time in seconds between status polls (fallback).
@@ -1466,6 +1594,7 @@ class RemoteConversation(BaseConversation):
         # dropped after the run finishes on the server).
         TERMINAL_HARD_FALLBACK_SECS = 30.0
         terminal_first_seen_at: float | None = None
+        last_terminal: tuple[str, str | None] | None = None
 
         while True:
             elapsed = time.monotonic() - start_time
@@ -1482,7 +1611,16 @@ class RemoteConversation(BaseConversation):
             # 1. WebSocket delivers a run-completion signal
             # 2. Poll interval expires (fall through to REST poll)
             try:
-                ws_status = self._terminal_status_queue.get(timeout=poll_interval)
+                ws_status, ws_leaf_id = self._terminal_status_queue.get(
+                    timeout=poll_interval
+                )
+            except Empty:
+                ws_status, ws_leaf_id = None, None
+
+            if (
+                ws_status is not None
+                and ws_status != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
                 # Raises ConversationRunError on ERROR/STUCK; no-op otherwise.
                 self._handle_conversation_status(ws_status, since)
                 logger.info(
@@ -1497,14 +1635,13 @@ class RemoteConversation(BaseConversation):
                 # run-complete signals.
                 self._state.events.reconcile()
                 return
-            except Empty:
-                pass  # Queue.get() timed out, fall through to REST polling
 
             # Poll the server for status as a health check and fallback.
             # This catches ERROR/STUCK states that need immediate attention,
             # and provides a fallback if WebSocket is delayed/disconnected.
             try:
-                status = self._poll_status_once()
+                info = self._poll_conversation_info()
+                status = info.get("execution_status")
             except Exception as exc:
                 self._handle_poll_exception(exc)
                 # Reset on error: we cannot confirm the server is still in a
@@ -1519,14 +1656,40 @@ class RemoteConversation(BaseConversation):
                 # Raises ConversationRunError for ERROR/STUCK states
                 self._handle_conversation_status(status, since)
 
-                if status and ConversationExecutionStatus(status).is_terminal():
-                    # ERROR/STUCK have already been handled above. FINISHED from
-                    # REST is advisory because stop hooks can still veto it;
-                    # prefer waiting for the server's post-run WebSocket state update.
-                    terminal_poll_count += 1
+                waiting = status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                run_active = info.get("run_active")
+                if waiting and run_active is False:
+                    self._state._replace_snapshot(info)
+                    self._state.events.reconcile()
+                    return
+
+                legacy_wait = waiting and run_active is None
+                leaf_id = info.get("leaf_event_id")
+                new_wait = not started_waiting or (
+                    start_leaf_id is not None
+                    and leaf_id is not None
+                    and leaf_id != start_leaf_id
+                )
+                if (
+                    legacy_wait
+                    and new_wait
+                    and ws_status == status
+                    and ws_leaf_id == leaf_id
+                    and self._reconcile_confirmation_wait(leaf_id, from_ws=True)
+                ):
+                    self._state._replace_snapshot(info)
+                    return
+
+                if status and (
+                    legacy_wait or ConversationExecutionStatus(status).is_terminal()
+                ):
                     now = time.monotonic()
-                    if terminal_first_seen_at is None:
+                    terminal = (status, leaf_id if waiting else None)
+                    if terminal_first_seen_at is None or last_terminal != terminal:
                         terminal_first_seen_at = now
+                        terminal_poll_count = 0
+                        last_terminal = terminal
+                    terminal_poll_count += 1
                     if terminal_poll_count == TERMINAL_POLL_WARNING_THRESHOLD:
                         logger.warning(
                             "REST has reported terminal status %s for %d polls "
@@ -1539,6 +1702,10 @@ class RemoteConversation(BaseConversation):
                         )
                     terminal_secs = now - terminal_first_seen_at
                     if terminal_secs >= TERMINAL_HARD_FALLBACK_SECS:
+                        if waiting and not self._reconcile_confirmation_wait(leaf_id):
+                            terminal_first_seen_at = None
+                            terminal_poll_count = 0
+                            continue
                         logger.warning(
                             "REST has reported terminal status %s for %.0fs "
                             "with no post-run WebSocket snapshot; accepting as "
@@ -1548,12 +1715,37 @@ class RemoteConversation(BaseConversation):
                             terminal_secs,
                             elapsed,
                         )
-                        self._state.refresh_from_server()
-                        self._state.events.reconcile()
+                        if waiting:
+                            self._state._replace_snapshot(info)
+                        else:
+                            self._state.refresh_from_server()
+                            self._state.events.reconcile()
                         return
                 else:
                     terminal_poll_count = 0
                     terminal_first_seen_at = None
+
+    def _reconcile_confirmation_wait(
+        self, leaf_id: str | None, *, from_ws: bool = False
+    ) -> bool:
+        self._state.events.reconcile()
+        if leaf_id is None:
+            return True
+        events = self._state.events
+        # A persisted status can lag the execution_status events during a step.
+        saw_status = False
+        for event in reversed(events):
+            if event.id == leaf_id:
+                return not isinstance(event, ConfirmationDecisionEvent)
+            if (
+                not saw_status
+                and isinstance(event, ConversationStateUpdateEvent)
+                and event.key == "execution_status"
+            ):
+                if event.value != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
+                    return False
+                saw_status = True
+        return from_ws
 
     def _drain_terminal_status_queue(self) -> None:
         """Empty the WS terminal-status hint queue.
@@ -1567,16 +1759,14 @@ class RemoteConversation(BaseConversation):
             except Empty:
                 break
 
-    def _poll_status_once(self) -> str | None:
-        """Fetch the current execution status from the remote conversation."""
+    def _poll_conversation_info(self) -> dict:
         resp = _send_request(
             self._client,
             "GET",
             f"{CONVERSATIONS_PATH}/{self._id}",
             timeout=30,
         )
-        info = resp.json()
-        return info.get("execution_status")
+        return resp.json()
 
     def _handle_conversation_status(self, status: str | None, since: int = 0) -> bool:
         """Handle non-running statuses; return True if the run is complete."""
@@ -1648,6 +1838,7 @@ class RemoteConversation(BaseConversation):
             f"{CONVERSATIONS_PATH}/{self._id}/confirmation_policy",
             json=payload,
         )
+        self._state.refresh_from_server()
 
     def set_security_analyzer(self, analyzer: SecurityAnalyzerBase | None) -> None:
         """Set the security analyzer for the remote conversation."""
@@ -1664,15 +1855,45 @@ class RemoteConversation(BaseConversation):
         )
 
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
-        # Equivalent to rejecting confirmation: pause
+        """Reject the pending actions through the server's confirmation response.
+
+        The server records this as the caller's rejection, the same as
+        ``respond_to_confirmation(False, reason)``.
+        """
         _send_request(
             self._client,
             "POST",
             (f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation"),
             json={"accept": False, "reason": reason},
         )
+        self._state._invalidate_snapshot()
+
+    def respond_to_confirmation(
+        self, accept: bool, reason: str = "User rejected the action"
+    ) -> None:
+        """Answer the tool calls waiting for confirmation with your decision.
+
+        Sends the decision to the server, which records it as a
+        ``ConfirmationDecisionEvent``. It says what you allowed; the calls'
+        observations and errors show what ran. Accepting has the server run
+        the conversation, then waits for that run like ``run()`` does and
+        raises :class:`ConversationRunError` as it does. Rejecting gives each
+        waiting call a ``UserRejectObservation`` with ``reason`` and does not
+        run it.
+        """
+        if not accept:
+            self.reject_pending_actions(reason)
+            return
+        self._start_run(
+            f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation",
+            {"accept": True, "reason": reason},
+            blocking=True,
+            poll_interval=1.0,
+            timeout=3600.0,
+        )
 
     def pause(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",
@@ -1680,11 +1901,13 @@ class RemoteConversation(BaseConversation):
         )
 
     def interrupt(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",
             f"{CONVERSATIONS_PATH}/{self._id}/interrupt",
         )
+        self._state.refresh_from_server()
 
     def load_plugin(self, plugin_ref: str) -> None:
         _send_request(
@@ -1694,6 +1917,53 @@ class RemoteConversation(BaseConversation):
             json={"plugin_ref": plugin_ref},
         )
 
+    def get_model_router(self) -> ModelRouterStatus:
+        resp = _send_request(
+            self._client,
+            "GET",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router",
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def add_model_router_route(
+        self,
+        profile_name: str,
+        *,
+        route_name: str | None = None,
+        base_route_name: str = "default",
+    ) -> ModelRouterStatus:
+        payload = {
+            "profile_name": profile_name,
+            "route_name": route_name,
+            "base_route_name": base_route_name,
+        }
+        resp = _send_request(
+            self._client,
+            "POST",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router/routes",
+            json=payload,
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def update_model_router_selection(
+        self, selection: ModelRouterSelection
+    ) -> ModelRouterStatus:
+        resp = _send_request(
+            self._client,
+            "PATCH",
+            f"{CONVERSATIONS_PATH}/{self._id}/model_router",
+            json={"selection": selection.model_dump(mode="json")},
+        )
+        return ModelRouterStatus.model_validate(resp.json())
+
+    def switch_routed_llm(self, route_name: str) -> ModelRouterStatus:
+        return self.update_model_router_selection(
+            ModelRouterSelection(mode="manual", manual_route_name=route_name)
+        )
+
+    def resume_auto_llm_routing(self) -> ModelRouterStatus:
+        return self.update_model_router_selection(ModelRouterSelection(mode="auto"))
+
     def update_secrets(self, secrets: Mapping[str, SecretValue]) -> None:
         from openhands.sdk.secret.secrets import SecretSource
 
@@ -1701,10 +1971,10 @@ class RemoteConversation(BaseConversation):
         for key, value in secrets.items():
             if isinstance(value, SecretSource):
                 # Pydantic model → dict with "kind" discriminator for server.
-                # expose_secrets=True prevents SecretStr fields (e.g. header
-                # values) from being redacted during serialization.
+                # A plaintext dump keeps SecretStr fields (e.g. header
+                # values) from being redacted.
                 serializable_secrets[key] = value.model_dump(
-                    mode="json", context={"expose_secrets": True}
+                    mode="json", context=client_context("plaintext")
                 )
             elif callable(value):
                 serializable_secrets[key] = value()
@@ -1791,13 +2061,20 @@ class RemoteConversation(BaseConversation):
         conversation state by adding a condensation event to the history.
 
         Raises:
-            HTTPError: If the server returns an error (e.g., no condenser configured).
+            RemoteConversationValueError: If no condenser is configured. It is
+                both a ``ValueError`` and an ``httpx.HTTPStatusError`` (409).
+            httpx.HTTPStatusError: For other server errors.
         """
-        _send_request(
-            self._client,
-            "POST",
-            f"{CONVERSATIONS_PATH}/{self._id}/condense",
-        )
+        try:
+            _send_request(
+                self._client,
+                "POST",
+                f"{CONVERSATIONS_PATH}/{self._id}/condense",
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 409:
+                raise RemoteConversationValueError.from_http_error(error) from error
+            raise
 
     def fork(
         self,
@@ -1864,7 +2141,7 @@ class RemoteConversation(BaseConversation):
 
         agent_cls = type(self.agent)
         fork_agent = agent_cls.model_validate(
-            self.agent.model_dump(context={"expose_secrets": True}),
+            self.agent.model_dump(context=client_context("plaintext")),
         )
 
         server_tags: dict[str, str] | None = fork_info.get("tags") or None
@@ -1890,15 +2167,22 @@ class RemoteConversation(BaseConversation):
             event_id: Event to make the new HEAD, or ``None`` for the empty tree.
 
         Raises:
-            httpx.HTTPStatusError: If the server rejects the event id (e.g. 404
-                for an unknown event).
+            RemoteConversationValueError: If the server does not know the event
+                id. It is both a ``ValueError`` and an ``httpx.HTTPStatusError``
+                (404).
+            httpx.HTTPStatusError: For other server errors.
         """
-        _send_request(
-            self._client,
-            "POST",
-            f"{CONVERSATIONS_PATH}/{self._id}/navigate",
-            json={"event_id": event_id},
-        )
+        try:
+            _send_request(
+                self._client,
+                "POST",
+                f"{CONVERSATIONS_PATH}/{self._id}/navigate",
+                json={"event_id": event_id},
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                raise RemoteConversationValueError.from_http_error(error) from error
+            raise
         self._state.refresh_from_server()
 
     def execute_tool(self, tool_name: str, action: "Action") -> "Observation":
