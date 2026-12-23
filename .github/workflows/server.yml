@@ -312,13 +312,13 @@ jobs:
 
     build-and-push-image:
         name: Build & Push (${{ matrix.variant }}-${{ matrix.arch }})
-        # Run on push events, pull requests from the same repository (not forks), and manual workflow_dispatch
-        # Fork PRs cannot push to GHCR and would fail authentication
+        # The default image belongs to upstream. A fork can publish manually
+        # by selecting an image in its own GHCR namespace.
         if: >
-            github.event_name == 'push' ||
-            github.event_name == 'workflow_dispatch' ||
-            (github.event_name == 'pull_request' &&
-             !github.event.pull_request.head.repo.fork)
+            (github.repository == 'OpenHands/software-agent-sdk' &&
+             (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)) ||
+            (github.event_name == 'workflow_dispatch' &&
+             startsWith(inputs.image, format('ghcr.io/{0}/', github.repository_owner)))
         strategy:
             fail-fast: false
             matrix:
@@ -610,11 +610,6 @@ jobs:
     merge-manifests:
         name: Merge Multi-Arch Manifests
         needs: build-and-push-image
-        if: >
-            github.event_name == 'push' ||
-            github.event_name == 'workflow_dispatch' ||
-            (github.event_name == 'pull_request' &&
-             !github.event.pull_request.head.repo.fork)
         runs-on: ubuntu-24.04
         strategy:
             matrix:
