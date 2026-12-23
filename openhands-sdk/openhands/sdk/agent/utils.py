@@ -30,11 +30,15 @@ from openhands.sdk.event.condenser import Condensation
 from openhands.sdk.event.llm_convertible.action import ActionEvent
 from openhands.sdk.event.llm_convertible.message import MessageEvent
 from openhands.sdk.event.llm_convertible.system import SystemPromptEvent
-from openhands.sdk.llm import LLM, Message
+from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm.mixins.fn_call_converter import (
+    TERMINAL_COMMAND_PREFIX_ALIASES,
+    TOOL_NAME_ALIASES,
+)
 
 
 if TYPE_CHECKING:
-    from openhands.sdk.llm.llm import LLMCallContext
+    from openhands.sdk.llm.call_context import LLMCallContext
 
 
 # Regex matching raw ASCII control characters (U+0000–U+001F) that are
@@ -60,29 +64,32 @@ def _responses_continuation_events(
     previous_response_id: str,
 ) -> list[LLMConvertibleEvent]:
     """Keep current instructions and inputs created after a stored response."""
-    boundary = next(
+    # A provider can reuse an ID. Match all actions from the latest attempt
+    # while keeping validation errors interleaved with that attempt's calls.
+    last = next(
         (
-            index
-            for index, event in enumerate(events)
+            event
+            for event in reversed(events)
             if isinstance(event, (ActionEvent, MessageEvent))
             and event.llm_response_id == previous_response_id
         ),
-        -1,
+        None,
     )
-    if boundary < 0:
+    if last is None:
         return events
-    return [
-        event
-        for index, event in enumerate(events)
-        if isinstance(event, SystemPromptEvent)
-        or (
-            index > boundary
-            and not (
-                isinstance(event, (ActionEvent, MessageEvent))
-                and event.llm_response_id == previous_response_id
-            )
-        )
-    ]
+
+    continuing = False
+    inputs: list[LLMConvertibleEvent] = []
+    for event in events:
+        if (
+            isinstance(event, (ActionEvent, MessageEvent))
+            and event.llm_response_id == previous_response_id
+            and event.llm_attempt_id == last.llm_attempt_id
+        ):
+            continuing = True
+        elif continuing or isinstance(event, SystemPromptEvent):
+            inputs.append(event)
+    return inputs
 
 
 def _anthropic_compaction_events(
@@ -246,7 +253,11 @@ def fix_malformed_tool_arguments(
 
             origin = get_origin(expected_type)
             if origin is Union or origin is types.UnionType:
-                type_args = get_args(expected_type)
+                # Unwrap Annotated members too, e.g. Annotated[list[int], ...] | None
+                type_args = [
+                    get_args(arg)[0] if get_origin(arg) is Annotated else arg
+                    for arg in get_args(expected_type)
+                ]
                 expected_origins = [get_origin(arg) or arg for arg in type_args]
             else:
                 expected_origins = [origin or expected_type]
@@ -300,17 +311,6 @@ def fix_malformed_tool_arguments(
     return fixed_arguments
 
 
-TOOL_NAME_ALIASES: dict[str, str] = {
-    "bash": "terminal",
-    "command": "terminal",
-    "execute": "terminal",
-    "execute_bash": "terminal",
-    "git": "terminal",
-    "reset": "terminal",
-    "str_replace": "file_editor",
-    "str_replace_editor": "file_editor",
-}
-
 # Regex to detect malformed tool names (e.g., "str_replace </parameter"
 # or "str_replace</function>"). These occur when LLMs emit XML/HTML
 # tag fragments in tool names. The leading identifier is extracted and
@@ -329,12 +329,6 @@ def _extract_tool_name_base(tool_name: str) -> str:
     match = _MALFORMED_TOOL_NAME_RE.match(tool_name)
     return match.group(1) if match else tool_name
 
-
-# Terminal aliases that prepend the tool name to the command argument.
-# Unlike 'bash' which passes through the command directly, these tools
-# (e.g., 'git', 'reset') are themselves commands that should be combined
-# with their arguments (e.g., 'git status', 'reset clear').
-_TERMINAL_COMMAND_PREFIX_ALIASES = frozenset({"git", "reset"})
 
 # This fallback is intentionally tiny: it only accepts exact, bare command names
 # that are useful as read-only defaults when some models emit them as tool names.
@@ -566,7 +560,7 @@ def normalize_tool_call(
             # For terminal alias with prefix, combine tool name with command
             if (
                 alias_target == "terminal"
-                and base_name in _TERMINAL_COMMAND_PREFIX_ALIASES
+                and base_name in TERMINAL_COMMAND_PREFIX_ALIASES
             ):
                 original_command = arguments.get("command")
                 normalized_arguments = {
@@ -618,6 +612,34 @@ def normalize_tool_call(
             )
 
     return normalized_tool_name, normalized_arguments
+
+
+_TRAILING_ASSISTANT_NUDGE = (
+    "Your previous response has already been delivered to the user. If the user "
+    "sent a new message above that your previous response did not address, "
+    "respond to it now. Otherwise, continue the task."
+)
+
+
+def _ensure_trailing_user_message(messages: list[Message]) -> None:
+    """Append a request-only user turn when the history ends with the assistant.
+
+    A user message that lands while the LLM call is in flight is recorded before
+    the agent's reply (``astep`` releases the state lock for the network wait),
+    so the continued run would otherwise send ``[..., user, assistant]``. Chat
+    APIs expect the final turn to be a user turn, and Anthropic rejects a
+    trailing assistant message on models without prefill support. The nudge is
+    not persisted: it only shapes this request.
+    """
+    if not messages or messages[-1].role != "assistant":
+        return
+    logger.warning(
+        "LLM history ends with an assistant message; appending a user turn so "
+        "the request does not end with assistant prefill."
+    )
+    messages.append(
+        Message(role="user", content=[TextContent(text=_TRAILING_ASSISTANT_NUDGE)])
+    )
 
 
 @overload
@@ -706,6 +728,7 @@ def prepare_llm_messages(
     if additional_messages:
         messages.extend(additional_messages)
 
+    _ensure_trailing_user_message(messages)
     return messages
 
 
@@ -754,4 +777,5 @@ async def aprepare_llm_messages(
     if additional_messages:
         messages.extend(additional_messages)
 
+    _ensure_trailing_user_message(messages)
     return messages

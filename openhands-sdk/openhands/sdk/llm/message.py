@@ -16,6 +16,7 @@ from openhands.sdk.llm._message_normalization import (
     normalize_response_output,
     normalize_text_part,
 )
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import DEFAULT_TEXT_CONTENT_LIMIT, maybe_truncate
 from openhands.sdk.utils.deprecation import handle_deprecated_model_fields
@@ -42,6 +43,11 @@ class MessageToolCall(BaseModel):
     """
 
     id: str = Field(..., description="Canonical tool call id")
+    attempt_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Local SDK attempt ID, omitted from model requests.",
+    )
     responses_item_id: str | None = Field(
         default=None,
         description="Original Responses function_call.id, echoed verbatim on replay",
@@ -247,10 +253,16 @@ class ImageContent(BaseContent):
 
 
 class Message(BaseModel):
+    chat_replay: ChatReplay | None = Field(default=None, repr=False)
     # NOTE: this is not the same as EventSource
     # These are the roles in the LLM's APIs
     role: Literal["user", "system", "assistant", "tool"]
     content: Sequence[TextContent | ImageContent] = Field(default_factory=list)
+    attempt_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Local SDK attempt ID, omitted from model requests.",
+    )
     # - tool calls (from LLM)
     tool_calls: list[MessageToolCall] | None = None
     # - tool execution result (to LLM)
@@ -363,8 +375,8 @@ class Message(BaseModel):
         if self.role == "assistant" and self.tool_calls:
             message_dict["tool_calls"] = [tc.to_chat_dict() for tc in self.tool_calls]
             self._remove_content_if_empty(message_dict)
-        else:
-            self._normalize_empty_assistant_content(message_dict)
+        elif message_dict["content"] == []:
+            message_dict["content"] = ""
 
         # Tool result (observation) threading
         if self.role == "tool" and self.tool_call_id is not None:
@@ -406,7 +418,9 @@ class Message(BaseModel):
         prompt_cache_ttl: PromptCacheTTL = "5m",
     ) -> dict[str, Any]:
         content: list[dict[str, Any]] = []
-        role_tool_with_prompt_caching = False
+        role_tool_with_prompt_caching = self.role == "tool" and any(
+            item.cache_prompt for item in self.content
+        )
 
         # Add thinking blocks first (for Anthropic extended thinking)
         # Only add thinking blocks for assistant messages
@@ -420,6 +434,12 @@ class Message(BaseModel):
                 thinking_blocks_dicts.append(thinking_dict)
 
         for item in self.content:
+            if isinstance(item, TextContent) and not item.text.strip():
+                if self.role != "tool" and item.cache_prompt and content:
+                    # Keep the cached prefix when dropping its trailing blank block.
+                    content[-1]["cache_control"] = {"type": "ephemeral"}
+                continue
+
             # All content types now return list[dict[str, Any]]
             item_dicts = item.to_llm_dict(prompt_cache_ttl=prompt_cache_ttl)
 
@@ -433,7 +453,6 @@ class Message(BaseModel):
             # message level
             # See discussion here for details: https://github.com/BerriAI/litellm/issues/6422#issuecomment-2438765472
             if self.role == "tool" and item.cache_prompt:
-                role_tool_with_prompt_caching = True
                 for d in item_dicts:
                     d.pop("cache_control", None)
 
@@ -499,14 +518,6 @@ class Message(BaseModel):
             return
 
         # Any other content shape is left as-is
-
-    def _normalize_empty_assistant_content(self, message_dict: dict[str, Any]) -> None:
-        """Normalize empty plain assistant content for Chat Completions."""
-        if self.role != "assistant":
-            return
-
-        if message_dict.get("content") == []:
-            message_dict["content"] = ""
 
     def to_responses_value(self, *, vision_enabled: bool) -> str | list[dict[str, Any]]:
         """Return serialized form.

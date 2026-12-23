@@ -4,6 +4,7 @@
  * These tests verify the event type definitions and type guards.
  */
 
+import { isResponsesCompactionEvent, type ResponsesCompactionEvent } from '../index';
 import {
   MessageEvent,
   ActionEvent,
@@ -217,6 +218,18 @@ describe('Event Type Guards', () => {
 
       expect(event.kind).toBe('PauseEvent');
     });
+  });
+
+  it('distinguishes a Responses compaction from local condensation', () => {
+    const event: ResponsesCompactionEvent = {
+      kind: 'ResponsesCompactionEvent',
+      source: 'environment',
+      llm_response_id: 'resp_1',
+      item_id: 'cmp_1',
+    };
+
+    expect(isResponsesCompactionEvent(event)).toBe(true);
+    expect(isResponsesCompactionEvent({ kind: 'Condensation' })).toBe(false);
   });
 
   describe('CondensationEvents', () => {

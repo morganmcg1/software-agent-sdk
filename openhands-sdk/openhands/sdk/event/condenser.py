@@ -4,8 +4,24 @@ from pydantic import Field
 from rich.text import Text
 
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
-from openhands.sdk.event.types import EventID, SourceType
+from openhands.sdk.event.types import EventID, SourceType, UnmaskedID
 from openhands.sdk.llm import Message, TextContent
+
+
+class ResponsesCompactionEvent(Event):
+    """Record provider compaction without adding the encrypted item to history.
+
+    The stored response chain carries the compacted state. This event is only
+    for observers and never changes the local conversation view.
+    """
+
+    source: SourceType = "environment"
+    llm_response_id: EventID
+    item_id: UnmaskedID
+
+    @property
+    def visualize(self) -> Text:
+        return Text("The Responses API compacted the conversation.")
 
 
 class Condensation(Event):
@@ -28,6 +44,7 @@ class Condensation(Event):
         " forgotten events have been removed) indicating where the summary should be"
         " inserted. If not provided, the summary will not be inserted into the view.",
     )
+    llm_attempt_id: EventID | None = Field(default=None, exclude=True)
     llm_response_id: EventID = Field(
         description=(
             "Completion or Response ID of the LLM response that generated this event"

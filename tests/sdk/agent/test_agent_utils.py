@@ -5,10 +5,7 @@ from unittest.mock import Mock, patch
 import pytest
 from pydantic import Field
 
-from openhands.sdk.agent.utils import (
-    aprepare_llm_messages,
-    prepare_llm_messages,
-)
+from openhands.sdk.agent.utils import aprepare_llm_messages, prepare_llm_messages
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.event import (
@@ -21,11 +18,11 @@ from openhands.sdk.event import (
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.llm import (
     LLM,
+    LLMCallContext,
     Message,
     MessageToolCall,
     TextContent,
 )
-from openhands.sdk.llm.llm import LLMCallContext
 from openhands.sdk.tool import Action, Observation
 
 
@@ -291,6 +288,37 @@ def test_prepare_llm_messages_does_not_rebuild_view(monkeypatch, sample_events) 
     )
 
 
+def test_stored_response_resumes_only_the_latest_attempt_when_id_is_reused(
+    stored_responses_llm: LLM,
+) -> None:
+    response_id = "resp_reused"
+    events: list[LLMConvertibleEvent] = []
+    for attempt in ("first", "second"):
+        action = action_event(attempt, response_id, executable=True)
+        action = action.model_copy(
+            update={
+                "tool_call": action.tool_call.model_copy(update={"attempt_id": attempt})
+            }
+        )
+        events.extend(
+            [
+                action,
+                ObservationEvent(
+                    observation=MockAgentUtilsObservation(result=attempt),
+                    action_id=action.id,
+                    tool_name=action.tool_name,
+                    tool_call_id=attempt,
+                ),
+            ]
+        )
+    messages = prepare_llm_messages(
+        View(events=events),
+        llm=stored_responses_llm,
+        call_context=LLMCallContext(previous_response_id=response_id),
+    )
+    assert responses_output_call_ids(messages) == ["second"]
+
+
 def test_prepare_stored_response_keeps_interleaved_tool_errors(
     stored_responses_llm: LLM,
     interleaved_tool_errors: tuple[str, list[LLMConvertibleEvent]],
@@ -352,3 +380,36 @@ def test_prepare_stored_response_preserves_successful_tool_outputs(
     assert responses_output_call_ids(messages) == [
         f"call_{index}" for index in range(batch_size)
     ]
+
+
+def test_prepare_llm_messages_appends_user_turn_after_trailing_assistant(
+    sample_events,
+):
+    """A history ending with the agent's reply is sent with a closing user turn.
+
+    This happens when a user message lands while the agent's final reply is
+    still in flight: the reply is recorded after it and the continued run would
+    otherwise send a request ending with the assistant, which Anthropic rejects
+    as unsupported prefill.
+    """
+    view = View(events=sample_events)  # last event is an agent message
+
+    result = prepare_llm_messages(view)
+
+    assert [m.role for m in result] == ["assistant", "user", "assistant", "user"]
+    closing = result[-1].content[0]
+    assert isinstance(closing, TextContent) and "previous response" in closing.text
+    assert len(view.events) == 3, "the closing turn is request-only, never stored"
+
+
+async def test_aprepare_llm_messages_appends_user_turn_after_trailing_assistant(
+    sample_events,
+):
+    """Async variant: same closing user turn, same untouched view."""
+    view = View(events=sample_events)
+
+    result = await aprepare_llm_messages(view)
+
+    assert isinstance(result, list)
+    assert [m.role for m in result] == ["assistant", "user", "assistant", "user"]
+    assert len(view.events) == 3

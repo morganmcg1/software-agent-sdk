@@ -2,14 +2,16 @@
 and branch-slice fork through a real LocalConversation (no LLM). (#3747, #3748)
 """
 
+import asyncio
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from litellm import ChatCompletionMessageToolCall
 from litellm.types.utils import Function
-from pydantic import SecretStr
+from pydantic import PrivateAttr, SecretStr
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.context.view import View
@@ -24,6 +26,7 @@ from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID, SourceType
 from openhands.sdk.event.user_action import PauseEvent
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.schema import Action
 
 
@@ -219,6 +222,28 @@ def test_fork_from_event_slices_the_branch():
         # Running the fork continues from the cut point.
         e3 = _emit(fork, _msg("c"))
         assert _by_id(fork.state.events, e3.id).parent_id == e1.id
+
+
+@pytest.mark.parametrize("from_leaf", [False, True], ids=["full", "branch-slice"])
+def test_fork_of_a_log_with_a_lost_event_file(from_leaf):
+    """A copy whose parent's file was lost links to the bridged parent instead
+    of being rejected, so the fork gets the source's branch."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conv = _conversation(tmp, delete_on_close=False)
+        e0 = _emit(conv, _msg("root"))
+        _emit(conv, _msg("a"))
+        e2 = _emit(conv, _msg("b"))
+        conv_id = conv.id
+        persist = Path(conv.state.persistence_dir)  # type: ignore[arg-type]
+        conv.close()
+        next(persist.glob("events/event-00001-*.json")).unlink()
+
+        resumed = _conversation(tmp, conversation_id=conv_id, delete_on_close=False)
+        fork = resumed.fork(from_event_id=e2.id if from_leaf else None)
+
+        assert _view_ids(resumed) == [e0.id, e2.id]
+        assert _view_ids(fork) == [e0.id, e2.id]
+        assert _by_id(fork.state.events, e2.id).parent_id == e0.id
 
 
 def test_fork_after_condensation_replays_correctly():
@@ -636,3 +661,62 @@ def test_fork_preserves_empty_head():
         fork = conv.fork()
         assert fork.state.head_is_empty is True
         assert _view_ids(fork) == []
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_resumed_tool_call_reaches_the_model_with_its_result(use_async):
+    """Navigating back to a tool call without a result and resuming runs the
+    call; the next request carries the call and its result together."""
+
+    class Recording(TestLLM):
+        _requests: list[list[Message]] = PrivateAttr(default_factory=list)
+
+        def completion(self, messages: list[Message], *args: Any, **kwargs: Any):
+            self._requests.append(list(messages))
+            return super().completion(messages, *args, **kwargs)
+
+    def think(call_id: str) -> Message:
+        return Message(
+            role="assistant",
+            content=[TextContent(text="")],
+            tool_calls=[
+                MessageToolCall(
+                    id=call_id,
+                    name="think",
+                    arguments='{"thought": "x"}',
+                    origin="completion",
+                )
+            ],
+        )
+
+    def say(text: str) -> Message:
+        return Message(role="assistant", content=[TextContent(text=text)])
+
+    llm = Recording.from_messages([think("c1"), say("first"), say("alt"), say("ok")])
+    assert isinstance(llm, Recording)
+    conversation = Conversation(
+        agent=Agent(
+            llm=llm, tools=[], include_default_tools=["FinishTool", "ThinkTool"]
+        )
+    )
+    assert isinstance(conversation, LocalConversation)
+    conversation.send_message("root")
+    root = conversation.state.events[-1]
+    conversation.run()
+    call = next(e for e in conversation.state.events if isinstance(e, ActionEvent))
+    conversation.navigate_to(root.id)
+    conversation.send_message("alternative")
+    conversation.run()
+    conversation.navigate_to(call.id)
+    conversation.send_message("resume")
+    if use_async:
+        asyncio.run(conversation.arun())
+    else:
+        conversation.run()
+
+    last = llm._requests[-1]
+    calls = [c.id for m in last for c in (m.tool_calls or [])]
+    results = [m.tool_call_id for m in last if m.role == "tool"]
+    assert calls == ["c1"]
+    assert results == ["c1"]
+    conversation.close()
