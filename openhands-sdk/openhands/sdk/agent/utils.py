@@ -62,8 +62,10 @@ logger = logging.getLogger(__name__)
 def _responses_continuation_events(
     events: list[LLMConvertibleEvent],
     previous_response_id: str,
+    *,
+    system_in_input: bool,
 ) -> list[LLMConvertibleEvent]:
-    """Keep current instructions and inputs created after a stored response."""
+    """Keep new inputs and any instructions the provider does not carry over."""
     # A provider can reuse an ID. Match all actions from the latest attempt
     # while keeping validation errors interleaved with that attempt's calls.
     last = next(
@@ -87,7 +89,11 @@ def _responses_continuation_events(
             and event.llm_attempt_id == last.llm_attempt_id
         ):
             continuing = True
-        elif continuing or isinstance(event, SystemPromptEvent):
+        elif continuing or (
+            isinstance(event, SystemPromptEvent) and not system_in_input
+        ):
+            # Stored input includes the system message. Top-level instructions
+            # apply to one request only and must be sent again.
             inputs.append(event)
     return inputs
 
@@ -713,10 +719,11 @@ def prepare_llm_messages(
             case Condensation():
                 return condensation_result
 
-    if stored_responses and call_context and call_context.previous_response_id:
+    if llm and stored_responses and call_context and call_context.previous_response_id:
         llm_convertible_events = _responses_continuation_events(
             llm_convertible_events,
             call_context.previous_response_id,
+            system_in_input=llm.sends_system_as_responses_input(),
         )
     elif anthropic_compaction:
         llm_convertible_events = _anthropic_compaction_events(llm_convertible_events)
@@ -764,10 +771,11 @@ async def aprepare_llm_messages(
             case Condensation():
                 return condensation_result
 
-    if stored_responses and call_context and call_context.previous_response_id:
+    if llm and stored_responses and call_context and call_context.previous_response_id:
         llm_convertible_events = _responses_continuation_events(
             llm_convertible_events,
             call_context.previous_response_id,
+            system_in_input=llm.sends_system_as_responses_input(),
         )
     elif anthropic_compaction:
         llm_convertible_events = _anthropic_compaction_events(llm_convertible_events)
