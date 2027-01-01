@@ -3444,6 +3444,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             return self.api_mode == "responses"
         return self._model_features().supports_responses_api
 
+    def sends_system_as_responses_input(self) -> bool:
+        """Whether the system prompt is stored with the Responses input items."""
+        return self.responses_prompt_cache_breakpoint and not self.is_subscription
+
     def uses_anthropic_compaction(self) -> bool:
         """Whether Anthropic owns context compaction for this LLM."""
 
@@ -3795,11 +3799,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         cache_breakpoint_available = self.responses_prompt_cache_breakpoint
 
         for m in msgs:
-            if (
-                m.role == "system"
-                and self.responses_prompt_cache_breakpoint
-                and not self.is_subscription
-            ):
+            if m.role == "system" and self.sends_system_as_responses_input():
                 from openhands.sdk.llm.utils.responses_serialization import (
                     system_message_to_responses_item,
                 )

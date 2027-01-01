@@ -280,8 +280,9 @@ def test_tool_action_preserves_anthropic_compaction_block() -> None:
 
 
 @pytest.mark.parametrize("async_run", [False, True])
+@pytest.mark.parametrize("cache_breakpoint", [False, True])
 async def test_responses_compaction_is_observable_without_replaying_the_payload(
-    monkeypatch, async_run: bool
+    monkeypatch, async_run: bool, cache_breakpoint: bool
 ) -> None:
     """Record each compaction once, even for a response with parallel calls."""
 
@@ -329,6 +330,7 @@ async def test_responses_compaction_is_observable_without_replaying_the_payload(
         responses_store=True,
         responses_use_previous_response_id=True,
         responses_compact_threshold=600_000,
+        responses_prompt_cache_breakpoint=cache_breakpoint,
     )
     events: list[Event] = []
     conversation = Conversation(
@@ -352,7 +354,17 @@ async def test_responses_compaction_is_observable_without_replaying_the_payload(
             assert Event.model_validate_json(marker.model_dump_json()) == marker
             assert marker not in conversation.state.view.events
         assert all("opaque" not in e.model_dump_json() for e in stored)
-        followup = transport.call_args.kwargs
+        initial, followup = (call.kwargs for call in transport.call_args_list)
+        if cache_breakpoint:
+            system = initial["input"][0]
+            assert system["role"] == "system"
+            assert system["content"][0]["prompt_cache_breakpoint"] == {
+                "mode": "explicit"
+            }
+            assert initial["instructions"] is followup["instructions"] is None
+        else:
+            assert initial["instructions"]
+            assert followup["instructions"] == initial["instructions"]
         assert followup["previous_response_id"] == "resp_tools"
         assert [item["call_id"] for item in followup["input"]] == ["call_a", "call_b"]
     finally:

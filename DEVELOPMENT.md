@@ -82,6 +82,11 @@ its message list with a `system` role.
 
 ### Documented exceptions
 
+- **Stored Responses:** If the system prompt was an input message, it already
+  leads the history referenced by `previous_response_id`. Send only new inputs
+  on continuation. Send the system prompt on a fresh chain. Repeat top-level
+  `instructions` on each request because the provider does not retain them.
+
 - **ACP agents:** the real system prompt and tools are managed by the ACP server, not by
   an SDK-constructed message list; the SDK emits a placeholder `SystemPromptEvent` for
   the visualizer.
